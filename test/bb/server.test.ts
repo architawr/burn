@@ -1053,6 +1053,24 @@ describe("what each call reads", () => {
     await vi.waitFor(async () => expect(await cost()).toBeCloseTo(5));
   });
 
+  it("answers a row it held when the call started, even if a change drops it while other rows are worked out", async () => {
+    const s = await setup({ logs: { [THREAD]: [user(), assistant(2)], [CHILD]: [user(), assistant(1)] } });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    expect((await s.rpc<{ threads: { cost: number }[] }>("costs", { threadIds: [THREAD] })).threads[0]?.cost).toBeCloseTo(2);
+    const release = s.hold();
+    try {
+      const both = s.rpc<{ threads: { threadId: string; cost: number }[] }>("costs", { threadIds: [THREAD, CHILD] });
+      await settle();
+      // A discount change drops every held row while CHILD's figures are still being read.
+      await s.harness.behavior.setSettings({ discount: 20 });
+      release();
+      const { threads } = await both;
+      expect(threads.map((t) => t.threadId)).toEqual([THREAD, CHILD]);
+    } finally {
+      release();
+    }
+  });
+
   it("reads no figures for the over-budget flags when no thread can have a budget", async () => {
     const others = Array.from({ length: 20 }, (_, n) => id(n));
     const s = await setup({ logs: Object.fromEntries([THREAD, ...others].map((t) => [t, [user(), assistant(1)]])), listed: [row(THREAD), ...others.map((t) => row(t))] });
