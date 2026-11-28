@@ -1,4 +1,4 @@
-import { ANTHROPIC_PRICES, OPENAI_CODEX_PRICES, type PriceOverrides, type PriceTable, withPrices } from "../../src/prices.js";
+import { ANTHROPIC_PRICES, ANTIGRAVITY_PRICES, OPENAI_CODEX_PRICES, type PriceOverrides, type PriceTable, withPrices } from "../../src/prices.js";
 
 /** How Burn reads one bb provider's threads. */
 export interface Harness {
@@ -16,7 +16,9 @@ export interface Harness {
 
 const HARNESSES: Readonly<Record<string, Harness>> = {
   pi: { reader: "pi-log", prices: null, cacheInInput: false, perCall: true },
-  "antigravity-plus": { reader: "antigravity-log", prices: ANTHROPIC_PRICES, cacheInInput: false, perCall: true },
+  // Both Antigravity providers run agy, which keeps one transcript per conversation on the host that ran it.
+  "antigravity-plus": { reader: "antigravity-log", prices: ANTIGRAVITY_PRICES, cacheInInput: false, perCall: true },
+  "acp-antigravity": { reader: "antigravity-log", prices: ANTIGRAVITY_PRICES, cacheInInput: false, perCall: true },
   "acp-omp": { reader: "omp-log", prices: null, cacheInInput: false, perCall: true },
   "acp-opencode": { reader: "opencode-db", prices: null, cacheInInput: false, perCall: true },
   // bb-plugin-opencode2 runs OpenCode v2 itself and keeps the same database
@@ -28,7 +30,7 @@ const HARNESSES: Readonly<Record<string, Harness>> = {
 
 const OTHER: Harness = { reader: "events", prices: null, cacheInInput: null, perCall: false };
 
-const NAMES: Readonly<Record<string, string>> = { "antigravity-plus": "Antigravity", pi: "pi", "acp-omp": "OMP", "acp-opencode": "OpenCode", opencode2: "OpenCode v2", codex: "Codex", "claude-code": "Claude Code" };
+const NAMES: Readonly<Record<string, string>> = { "antigravity-plus": "Antigravity", "acp-antigravity": "Antigravity", pi: "pi", "acp-omp": "OMP", "acp-opencode": "OpenCode", opencode2: "OpenCode v2", codex: "Codex", "claude-code": "Claude Code" };
 
 /** A bb provider's name for people; one Burn does not know reads as its id. */
 export const harnessName = (providerId: string): string => (Object.hasOwn(NAMES, providerId) ? (NAMES[providerId] as string) : providerId);

@@ -3,7 +3,7 @@ import { basename, dirname, join } from "node:path";
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent, ExperimentalHostWatchSubscription } from "@get-bb/plugin-sdk";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { CHANGED_MAX, hostContract, hostSignals } from "./contract.js";
-import { antigravityBrainDir, createAntigravitySessions } from "./antigravity-sessions.js";
+import { createAntigravitySessions } from "./antigravity-sessions.js";
 import { createClaudeSessions, claudeProjectsDir } from "./claude-sessions.js";
 import { createOpencodeDb, opencodeDbPath } from "./opencode-db.js";
 import { createPiSessions, hintedDir, isAccessDenied, ompSessionDir, piSessionDirs, type PiSessions } from "./pi-sessions.js";
@@ -51,8 +51,8 @@ export function createHostEntry(opts: {
   claudeDir?: string;
   antigravityDir?: string;
 } = {}) {
-  const agyDir = opts.antigravityDir ?? antigravityBrainDir();
-  const antigravity = createAntigravitySessions(agyDir);
+  // Without a fixed directory each conversation is looked up where Antigravity Provider + bound it, then in the host's profiles.
+  const antigravity = createAntigravitySessions(opts.antigravityDir);
   const claude = createClaudeSessions({ dir: opts.claudeDir ?? claudeProjectsDir() });
   const locate = opts.piDirs ?? ((hostDataDir) => piSessionDirs({ hostDataDir }));
   let pi: { dirs: readonly string[]; sessions: PiSessions } | null = null;
@@ -184,7 +184,7 @@ export function createHostEntry(opts: {
           }
           reports.push({ threadId, report: parsed?.success ? parsed.data : null, at: parsed?.success ? (got?.at ?? null) : null, ...unwatched });
         }
-        return { dir: harness === "antigravity" ? agyDir : harness === "omp" ? ompDir : piOf(context).dirs.join(", "), reports };
+        return { dir: harness === "antigravity" ? antigravity.dirs.join(", ") : harness === "omp" ? ompDir : piOf(context).dirs.join(", "), reports };
       },
     },
   });

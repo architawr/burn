@@ -4,6 +4,10 @@ Notable changes to Burn, newest first.
 
 Burn follows [semantic versioning](https://semver.org). Releases from 0.4.0 on are tagged `vX.Y.Z` in this repository; earlier versions were not tagged. Each release's commit message has the full detail, including how the release was checked.
 
+## Unreleased
+
+- **Antigravity threads show what they cost.** Burn reads the usage of Antigravity Provider + (`antigravity-plus`) and Antigravity (`acp-antigravity`) threads from agy's transcript on the machine that ran them, whether that is Linux, macOS or Windows. It looks in the profile Antigravity Provider + opened the conversation with, then in the one `BB_ANTIGRAVITY_GEMINI_DIR` and `BB_ANTIGRAVITY_APP_DATA_DIR` name, then in `~/.gemini/antigravity-cli`. Calls are priced at Google's list prices for Gemini 4 (Neon, Carbon, Argon, Hydrogen) and Gemini 3.x, Anthropic's for Claude and Vertex AI's for GPT-OSS 120B, so no price overrides are needed; overrides still replace a built-in rate. ([#25](https://github.com/kalindudc/burn/issues/25))
+
 ## 0.12.0 - 2026-11-28
 
 Burn adds spend graphs and agent budget tools in BB, fixes early budget stops in BB-managed Pi, and restores usage figures for OpenCode v2 threads.

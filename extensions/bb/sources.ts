@@ -16,6 +16,7 @@ const partialEventNotes: Readonly<Record<string, string>> = {
   "opencode2": "Limited coverage: OpenCode's database is unavailable. Only BB's recorded usage is shown; model calls, cost and child sessions may be missing.",
   "claude-code": "Limited coverage: saved history is unavailable; some subagent usage and earlier turns may be missing.",
   "antigravity-plus": "Antigravity transcripts are unavailable. Showing usage recorded by BB.",
+  "acp-antigravity": "Antigravity transcripts are unavailable. Showing usage recorded by BB.",
 };
 
 const FACTS_TTL_MS = 5 * 60_000;

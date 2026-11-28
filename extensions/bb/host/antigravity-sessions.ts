@@ -1,11 +1,64 @@
-import { open } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { ANTHROPIC_PRICES, listCost, priceOf, withPrices, type PriceOverrides } from "../../../src/prices.js";
+import { isAbsolute, join, normalize } from "node:path";
+import { ANTIGRAVITY_PRICES, listCost, priceOf, withPrices, type PriceOverrides } from "../../../src/prices.js";
 import { buildReport, promptExcerpt, type EntryLike, type TokenParts } from "../../../src/report.js";
 
-export const antigravityBrainDir = (env = process.env, home = homedir()) =>
-  join(resolve(home, env.BB_ANTIGRAVITY_GEMINI_DIR || ".gemini", env.BB_ANTIGRAVITY_APP_DATA_DIR || "antigravity-cli"), "brain");
+type Env = Readonly<Record<string, string | undefined>>;
+const nonEmpty = (v: string | undefined) => (v !== undefined && v.trim() !== "" ? v.trim() : undefined);
+
+/**
+ * agy's app data directory, following its own rules: `--gemini-dir` (default `.gemini`) is taken
+ * from the home directory unless absolute, and `--app-data-dir` (default `antigravity-cli`) from
+ * the Gemini directory unless absolute. Antigravity Provider + passes the BB_ANTIGRAVITY_* variables as those flags.
+ */
+export function antigravityAppDataDir(env: Env = process.env, home = homedir()): string {
+  const gemini = nonEmpty(env.BB_ANTIGRAVITY_GEMINI_DIR) ?? ".gemini";
+  const geminiDir = isAbsolute(gemini) ? normalize(gemini) : join(home, gemini);
+  const appData = nonEmpty(env.BB_ANTIGRAVITY_APP_DATA_DIR) ?? "antigravity-cli";
+  return isAbsolute(appData) ? normalize(appData) : join(geminiDir, appData);
+}
+
+export const antigravityBrainDir = (env: Env = process.env, home = homedir()) => join(antigravityAppDataDir(env, home), "brain");
+
+/** Where Antigravity Provider + records which app data directory each conversation was opened with. */
+export const antigravityBindingsPath = (env: Env = process.env, home = homedir()) =>
+  join(nonEmpty(env.BB_ANTIGRAVITY_TASK_STATE_DIR) ?? join(home, ".bb", "plugin-data", "bb-plugin-antigravity-plus"), "profile-bindings.json");
+
+/**
+ * The brain directories that can hold a conversation, most specific first: the one Antigravity
+ * Provider + bound the conversation to, then the host's configured and default profiles.
+ */
+export function createBrainDirs(opts: { env?: Env; home?: string; bindingsPath?: string } = {}) {
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const bindingsPath = opts.bindingsPath ?? antigravityBindingsPath(env, home);
+  const fallback = [...new Set([antigravityBrainDir(env, home), antigravityBrainDir({}, home)])];
+  let bound: { stamp: number; dirs: Map<string, string> } | null = null;
+  async function bindings(): Promise<Map<string, string>> {
+    let stamp: number;
+    try { stamp = (await stat(bindingsPath)).mtimeMs; } catch { return new Map(); }
+    if (bound?.stamp === stamp) return bound.dirs;
+    const dirs = new Map<string, string>();
+    try {
+      const state = JSON.parse(await readFile(bindingsPath, "utf8")) as { bindings?: unknown };
+      for (const b of Array.isArray(state.bindings) ? state.bindings : []) {
+        if (typeof b?.appDataDir !== "string" || !isAbsolute(b.appDataDir) || !Array.isArray(b.sessionIds)) continue;
+        for (const id of b.sessionIds) if (typeof id === "string") dirs.set(id, join(normalize(b.appDataDir), "brain"));
+      }
+    } catch { /* A file being rewritten is read again on its next change. */ }
+    bound = { stamp, dirs };
+    return dirs;
+  }
+  return {
+    fallback,
+    async of(id: string): Promise<string[]> {
+      const own = (await bindings()).get(id);
+      return own === undefined ? fallback : [...new Set([own, ...fallback])];
+    },
+  };
+}
+
 const sessionId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const counter = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 type Step = { timestamp: string } & (
@@ -30,16 +83,20 @@ function stepOf(row: Record<string, unknown>): Step | undefined {
 }
 
 /** The documented transcript is one snapshot of the trajectory. Chunk and full files can mirror its steps. */
-export function createAntigravitySessions(dir = antigravityBrainDir()) {
+export function createAntigravitySessions(dir?: string | ReturnType<typeof createBrainDirs>) {
+  const brains = typeof dir === "string" ? { fallback: [dir], of: async () => [dir] } : (dir ?? createBrainDirs());
   const cache = new Map<string, Snapshot>();
   async function read(id: string): Promise<Snapshot | null> {
     let file;
-    try {
-      file = await open(join(dir, id, ".system_generated", "logs", "transcript.jsonl"), "r");
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw e;
+    for (const brain of await brains.of(id)) {
+      try {
+        file = await open(join(brain, id, ".system_generated", "logs", "transcript.jsonl"), "r");
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
     }
+    if (!file) return null;
     try {
       const { mtimeMs: stamp, size, ino } = await file.stat();
       const previous = cache.get(id);
@@ -64,8 +121,10 @@ export function createAntigravitySessions(dir = antigravityBrainDir()) {
     } finally { await file.close(); }
   }
   return {
+    /** The brain directories read when a conversation is not bound to one, for messages about a missing log. */
+    dirs: brains.fallback,
     async reportOf(ids: readonly string[], timeZone: string, opts: { prices?: PriceOverrides; since?: number; parentSessionIds?: readonly string[] } = {}) {
-      const prices = withPrices(ANTHROPIC_PRICES, opts.prices ?? {});
+      const prices = withPrices(ANTIGRAVITY_PRICES, opts.prices ?? {});
       const entries: EntryLike[] = [];
       let stamp = 0;
       let partial = false;
