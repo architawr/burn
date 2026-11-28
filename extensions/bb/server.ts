@@ -759,9 +759,13 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     ({ threadIds }: { threadIds: string[] }) => JSON.stringify(threadIds),
     async ({ threadIds }) => {
       const now = Date.now();
+      // Rows held now are answered from this copy: a change while the rest are worked out drops them from `rows`.
+      const kept = new Map<string, CostRow>();
       const missing = [...new Set(threadIds.filter((id) => {
         const held = rows.get(id);
-        return held === undefined || now - held.at >= ROW_TTL_MS || !sourcesCurrent(held);
+        const stale = held === undefined || now - held.at >= ROW_TTL_MS || !sourcesCurrent(held);
+        if (!stale) kept.set(id, held.row);
+        return stale;
       }))];
       const fresh = new Map<string, CostRow>();
       if (missing.length > 0) {
@@ -778,7 +782,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           }),
         );
       }
-      return { threads: threadIds.map((id) => (fresh.get(id) ?? rows.get(id)?.row) as CostRow) };
+      return { threads: threadIds.map((id) => (fresh.get(id) ?? kept.get(id)) as CostRow) };
     },
   );
   const overBudgetRead = coalesce(
