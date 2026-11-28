@@ -4,6 +4,10 @@ Notable changes to Burn, newest first.
 
 Burn follows [semantic versioning](https://semver.org). Releases from 0.4.0 on are tagged `vX.Y.Z` in this repository; earlier versions were not tagged. Each release's commit message has the full detail, including how the release was checked.
 
+## Unreleased
+
+- **Working agents no longer keep bb's server busy.** bb tells Burn up to once a second that a working thread has new events. Burn read that thread's events from bb, or marked its figures changed, on every notice, and each change made every open bb window ask for the figures again. Burn now folds a thread's notices into one read every 3 seconds; a finished turn still updates the figures at once.
+
 ## 0.12.0 - 2026-11-28
 
 Burn adds spend graphs and agent budget tools in BB, fixes early budget stops in BB-managed Pi, and restores usage figures for OpenCode v2 threads.
