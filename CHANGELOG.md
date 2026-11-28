@@ -7,6 +7,7 @@ Burn follows [semantic versioning](https://semver.org). Releases from 0.4.0 on a
 ## Unreleased
 
 - **Burn no longer stalls bb on a busy server.** Burn's code runs on bb's server thread, and every change to any thread used to make it work out the costs and over-budget flags of every thread again, for every open window. Cost rows are now kept per thread and worked out again only when that thread or one of its children changes, the over-budget flags read only threads that can have a budget, and the per-thread caches hold 5000 threads instead of 500.
+- **Working agents no longer keep bb's server busy.** bb tells Burn up to once a second that a working thread has new events. Burn read that thread's events from bb, or marked its figures changed, on every notice, and each change made every open bb window ask for the figures again. Burn now folds a thread's notices into one read every 3 seconds; a finished turn still updates the figures at once.
 
 ## 0.12.0 - 2026-11-28
 
