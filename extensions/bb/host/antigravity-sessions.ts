@@ -19,6 +19,7 @@ export const antigravityBrainDir = (home = homedir()): string => join(home, ".ge
 const safeId = (id: string): boolean => /^[a-zA-Z0-9_-]+$/.test(id);
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+const stepIndex = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
 
 interface CatalogRates {
   input: number;
@@ -49,7 +50,15 @@ interface FileState {
   stamp: number;
   ino: number;
   firstLine: string | null;
-  rows: ParsedRow[];
+  /**
+   * Prompts and model calls by step_index, the last line of a step winning. Kept when agy rewrites
+   * the file, as it does when it compacts a conversation, so steps it drops still count.
+   */
+  steps: Map<number, ParsedRow>;
+  /** Rows without a step_index in the file as it is now. */
+  loose: ParsedRow[];
+  /** The lowest step_index read from any version of the file; above 0 when agy compacted away steps Burn never read. */
+  lowest: number | null;
 }
 
 export interface AntigravityOptions {
@@ -210,14 +219,21 @@ function consumeLine(state: FileState, line: string): void {
   } catch {
     return;
   }
-  if (!isRecord(raw) || typeof raw.type !== "string" || typeof raw.created_at !== "string") return;
-  if (!Number.isFinite(Date.parse(raw.created_at))) return;
+  if (!isRecord(raw)) return;
+  const index = stepIndex(raw.step_index);
+  if (index !== null) state.lowest = state.lowest === null ? index : Math.min(state.lowest, index);
+  const row = parseRow(raw);
+  if (row === null) return;
+  if (index === null) state.loose.push(row);
+  else state.steps.set(index, row);
+}
 
-  if (raw.type === "USER_INPUT") {
-    state.rows.push({ kind: "user", timestamp: raw.created_at, content: extractAntigravityPrompt(raw.content) });
-    return;
-  }
-  if (raw.type !== "PLANNER_RESPONSE") return;
+function parseRow(raw: Record<string, unknown>): ParsedRow | null {
+  if (typeof raw.type !== "string" || typeof raw.created_at !== "string") return null;
+  if (!Number.isFinite(Date.parse(raw.created_at))) return null;
+
+  if (raw.type === "USER_INPUT") return { kind: "user", timestamp: raw.created_at, content: extractAntigravityPrompt(raw.content) };
+  if (raw.type !== "PLANNER_RESPONSE") return null;
 
   const stopReason: "error" | "aborted" | undefined =
     raw.status === "ERROR" || raw.error !== undefined
@@ -231,7 +247,7 @@ function consumeLine(state: FileState, line: string): void {
   const cacheWrite = num(raw.cache_write_tokens);
   const rawReasoning = raw.reasoning_tokens ?? raw.thinking_tokens;
   const reasoning = typeof rawReasoning === "number" && Number.isFinite(rawReasoning) && rawReasoning >= 0 ? rawReasoning : undefined;
-  if (input + output + cacheRead + cacheWrite === 0 && stopReason === undefined) return;
+  if (input + output + cacheRead + cacheWrite === 0 && stopReason === undefined) return null;
 
   const toolCalls: { type: "toolCall"; name: string }[] = [];
   if (Array.isArray(raw.tool_calls)) {
@@ -239,7 +255,7 @@ function consumeLine(state: FileState, line: string): void {
       if (isRecord(tc) && typeof tc.name === "string" && tc.name !== "") toolCalls.push({ type: "toolCall", name: tc.name });
     }
   }
-  state.rows.push({
+  return {
     kind: "assistant",
     timestamp: raw.created_at,
     model: typeof raw.model === "string" && raw.model !== "" ? raw.model : "unknown",
@@ -250,7 +266,7 @@ function consumeLine(state: FileState, line: string): void {
     reasoning,
     toolCalls,
     stopReason,
-  });
+  };
 }
 
 /**
@@ -308,19 +324,31 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
       if (code === "ENOENT" || code === "ENOTDIR") return null;
       throw err;
     }
-    let state = files.get(path);
+    const known = files.get(path);
+    let state = known;
+    let rewritten = false;
     if (state?.firstLine !== null && state !== undefined && info.size > state.offset) {
       const head = await open(path, "r");
       try {
         const bytes = Buffer.alloc(Buffer.byteLength(state.firstLine));
         const read = await head.read(bytes, 0, bytes.length, 0);
-        if (bytes.toString("utf8", 0, read.bytesRead) !== state.firstLine) state = undefined;
+        rewritten = bytes.toString("utf8", 0, read.bytesRead) !== state.firstLine;
       } finally {
         await head.close();
       }
     }
-    if (!state || info.size < state.offset || info.ino !== state.ino || (info.size === state.offset && info.mtimeMs !== state.stamp)) {
-      state = { offset: 0, carry: Buffer.alloc(0), stamp: 0, ino: info.ino, firstLine: null, rows: [] };
+    if (!state || rewritten || info.size < state.offset || info.ino !== state.ino || (info.size === state.offset && info.mtimeMs !== state.stamp)) {
+      // Read a rewritten file from the start, keeping the steps already read: compaction drops earlier steps from it.
+      state = {
+        offset: 0,
+        carry: Buffer.alloc(0),
+        stamp: 0,
+        ino: info.ino,
+        firstLine: null,
+        steps: known?.steps ?? new Map(),
+        loose: [],
+        lowest: known?.lowest ?? null,
+      };
     }
     if (state.offset < info.size) {
       const handle = await open(path, "r");
@@ -361,6 +389,7 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
     const entries: EntryLike[] = [];
     let found = 0;
     let missing = 0;
+    let compacted = 0;
     let at = 0;
     for (const id of ids) {
       const path = join(opts.dir, id, ".system_generated", "logs", "transcript.jsonl");
@@ -378,14 +407,20 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
       }
       found++;
       at = Math.max(at, state.stamp);
-      for (const row of state.rows) entries.push(toEntry(row, loadedCatalog, overrides, catalogRatesCache));
+      if (state.lowest !== null && state.lowest > 0) compacted++;
+      for (const row of [...state.steps.values(), ...state.loose]) entries.push(toEntry(row, loadedCatalog, overrides, catalogRatesCache));
     }
     if (found === 0 || entries.length === 0) return null;
     entries.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
     const built = buildReport(entries, null, { timeZone });
-    if (missing > 0) {
+    if (missing > 0 || compacted > 0) {
       built.coverage = "partial";
-      built.coverageNote = "Partial Antigravity history: some session transcripts are unavailable.";
+      built.coverageNote = [
+        missing > 0 ? "Partial Antigravity history: some session transcripts are unavailable." : "",
+        compacted > 0 ? "Partial Antigravity history: agy compacted the conversation before Burn read its earlier steps." : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
     }
     return { report: built, at };
   }

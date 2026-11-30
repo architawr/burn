@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
@@ -20,8 +20,8 @@ afterEach(() => {
 const TS = "2026-11-23T11:29:07.000Z";
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
 
-function userInput(content: string, created_at = TS) {
-  return { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at, content };
+function userInput(content: string, created_at = TS, step_index = 0) {
+  return { step_index, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at, content };
 }
 
 function planner(
@@ -80,6 +80,12 @@ function setup(opts: { withCatalog?: boolean } = {}) {
     return file;
   };
   return { base, dir, modelsPath, writeSession, reader: createAntigravitySessions({ dir, modelsPath }) };
+}
+
+/** Writes `rows` to a conversation's transcript as agy does: to a new file that replaces the old one. */
+function rewrite(file: string, rows: unknown[]): void {
+  writeFileSync(`${file}.tmp`, rows.map(line).join(""));
+  renameSync(`${file}.tmp`, file);
 }
 
 describe("antigravity prompt and model helpers", () => {
@@ -183,7 +189,7 @@ describe("createAntigravitySessions", () => {
     appendFileSync(file, line(planner({ model: "gemini-4-neon-low", input: 1_000_000, cacheRead: 0, output: 0 })));
     expect((await s.reader.reportOf(["ses-inc"], "UTC"))?.report.cost.total).toBeCloseTo(3, 9);
 
-    const next = line(userInput("Привет 🔥")) + line(planner({ model: "gemini-4-neon-low", input: 1_000_000, cacheRead: 0, output: 0 }));
+    const next = line(userInput("Привет 🔥", TS, 2)) + line(planner({ model: "gemini-4-neon-low", input: 1_000_000, cacheRead: 0, output: 0, step: 3 }));
     const bytes = Buffer.from(next);
     const cut = bytes.indexOf(0xf0) + 2;
     appendFileSync(file, bytes.subarray(0, cut));
@@ -282,5 +288,39 @@ describe("built-in Antigravity list prices", () => {
     ]);
     // 200k at the base $2/M, 300k at the tier's $4/M.
     expect((await s.reader.reportOf([parent], "UTC"))?.report.cost.total).toBeCloseTo(0.4 + 1.2, 9);
+  });
+});
+
+describe("agy steps and compaction", () => {
+  it("counts a step written twice once, with its last line", async () => {
+    const s = setup();
+    s.writeSession(parent, [
+      userInput("Hi"),
+      planner({ input: 1_000_000, cacheRead: 0, output: 0 }),
+      planner({ input: 1_000_000, cacheRead: 0, output: 0 }),
+      planner({ input: 2_000_000, cacheRead: 0, output: 0, step: 3 }),
+      planner({ input: 1_000_000, cacheRead: 0, output: 0, step: 3 }),
+    ]);
+    const got = await s.reader.reportOf([parent, parent], "UTC");
+    expect(got?.report).toMatchObject({ calls: 2, tokens: { input: 2_000_000 } });
+  });
+
+  it("keeps steps agy compacted away after Burn read them, and says so when it never did", async () => {
+    const s = setup();
+    const call = (step: number) => planner({ input: 1_000_000, cacheRead: 0, output: 0, step, model: "gemini-4-neon-high" });
+    const file = s.writeSession(parent, [userInput("Hi"), call(1), call(2)]);
+    expect((await s.reader.reportOf([parent], "UTC"))?.report.calls).toBe(2);
+    appendFileSync(file, line(call(3)));
+    // Compaction replaces the transcript with one that starts after the steps it summarised.
+    rewrite(file, [{ step_index: 3, type: "SYSTEM_MESSAGE", status: "DONE", created_at: TS, content: "summary" }, call(4), call(5)]);
+    const got = await s.reader.reportOf([parent], "UTC");
+    expect(got?.report).toMatchObject({ calls: 4, tokens: { input: 4_000_000 } });
+    expect(got?.report.cost.total).toBeCloseTo(12, 9);
+    expect(got?.report.coverage).not.toBe("partial");
+    expect(got?.report.turns).toHaveLength(1);
+
+    const fresh = createAntigravitySessions({ dir: s.dir, modelsPath: s.modelsPath });
+    const after = await fresh.reportOf([parent], "UTC");
+    expect(after?.report).toMatchObject({ calls: 2, coverage: "partial", coverageNote: expect.stringContaining("compacted") });
   });
 });
