@@ -1071,6 +1071,27 @@ describe("what each call reads", () => {
     }
   });
 
+  it("works the rows out again when the Thread budget setting changes", async () => {
+    const s = await setup({ logs: { [THREAD]: [user(), assistant(2)] } });
+    const row = async () => (await s.rpc<{ threads: { budget: unknown; state: string }[] }>("costs", { threadIds: [THREAD] })).threads[0];
+    expect(await row()).toMatchObject({ budget: null, state: "none" });
+    await s.harness.behavior.setSettings({ threadBudget: 1 });
+    expect(await row()).toMatchObject({ budget: { amount: 1, source: "setting" }, state: "over" });
+  });
+
+  it("does not keep rows worked out while the child listing failed", async () => {
+    const s = await setup({ descendants: { [THREAD]: [CHILD] }, logs: { [THREAD]: [user(), assistant(2)], [CHILD]: [user(), assistant(1)] } });
+    let failing = true;
+    s.harness.inspection.sdk.stub("threads.experimental_listDescendants", async ({ threadIds }: { threadIds: readonly string[] }) => {
+      if (failing) throw new Error("bb is busy");
+      return { threads: threadIds.map((threadId) => ({ threadId, descendantIds: threadId === THREAD ? [CHILD] : [] })) };
+    });
+    const family = async () => (await s.rpc<{ threads: { familyCost: number | null }[] }>("costs", { threadIds: [THREAD] })).threads[0]?.familyCost;
+    expect(await family()).toBeNull();
+    failing = false;
+    expect(await family()).toBeCloseTo(3);
+  });
+
   it("reads no figures for the over-budget flags when no thread can have a budget", async () => {
     const others = Array.from({ length: 20 }, (_, n) => id(n));
     const s = await setup({ logs: Object.fromEntries([THREAD, ...others].map((t) => [t, [user(), assistant(1)]])), listed: [row(THREAD), ...others.map((t) => row(t))] });

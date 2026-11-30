@@ -771,14 +771,22 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       if (missing.length > 0) {
         const epoch = rowsEpoch;
         const versions = new Map(missing.map((id) => [id, rowVersions.get(id) ?? 0]));
-        const [descendants, values] = await Promise.all([descendantsOf(missing), settings.get()]);
+        // A failed child listing answers without children this once, but its rows are not kept, so the next call lists again.
+        let listed = true;
+        const [descendants, values] = await Promise.all([
+          descendantsOf(missing, true).catch(() => {
+            listed = false;
+            return new Map<string, string[]>();
+          }),
+          settings.get(),
+        ]);
         const sourceVersions = new Map(missing.map((id) => [id, [id, ...(descendants.get(id) ?? [])].map((t): [string, number] => [t, source.version(t)])]));
         const resolved = await resolveMany([...missing, ...[...descendants.values()].flat()]);
         await Promise.all(
           missing.map(async (id) => {
             const row = await costRow(id, resolved.get(id)?.report ?? null, reportsIn(resolved, descendants.get(id) ?? []), values);
             fresh.set(id, row);
-            if (epoch === rowsEpoch && (rowVersions.get(id) ?? 0) === versions.get(id)) remember(rows, id, { row, at: now, sources: sourceVersions.get(id) ?? [] });
+            if (listed && epoch === rowsEpoch && (rowVersions.get(id) ?? 0) === versions.get(id)) remember(rows, id, { row, at: now, sources: sourceVersions.get(id) ?? [] });
           }),
         );
       }
@@ -816,6 +824,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       return { threads: rows.filter((r) => r !== null) };
     },
   );
+  // A row carries the thread's budget and state, which the Thread budget setting (and others) decide: any settings change drops them all.
+  settings.onChange((next, prev) => {
+    if (disposed || JSON.stringify(next) === JSON.stringify(prev)) return;
+    dropRows();
+    costsRead.invalidate();
+  });
   const spendHandlers = createSpendHandlers(spendDeps);
   const spendRead = coalesce((input) => JSON.stringify(input), spendHandlers.spend);
   readsChanged = (threadIds) => {
