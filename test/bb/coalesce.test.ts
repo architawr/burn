@@ -105,4 +105,25 @@ describe("throttleByKey", () => {
       vi.useRealTimers();
     }
   });
+
+  it("cancels one key's window without its trailing run and leaves the others", async () => {
+    vi.useFakeTimers();
+    try {
+      const runs: string[] = [];
+      const throttled = throttleByKey(1_000, (key) => void runs.push(key));
+      await throttled("a");
+      await throttled("b");
+      throttled("a");
+      throttled("b");
+      throttled.cancel("a");
+      throttled.cancel("missing");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(runs).toEqual(["a", "b", "b"]);
+      // A fresh call after cancel runs at once instead of waiting for the old window.
+      await throttled("a");
+      expect(runs).toEqual(["a", "b", "b", "a"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

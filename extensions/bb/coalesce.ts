@@ -30,6 +30,8 @@ export function coalesce<Input, Output>(key: (input: Input) => string, run: (inp
 export interface Throttled {
   /** The run started now, or undefined when the call was folded into the window's last run. */
   (key: string): Promise<void> | undefined;
+  /** Close the key's window without its trailing run, as when its thread is deleted. */
+  cancel(key: string): void;
   /** Drop every window still open, so nothing runs after the plugin stops. */
   dispose(): void;
 }
@@ -63,6 +65,12 @@ export function throttleByKey(ms: number, run: (key: string) => Promise<void> | 
       start(key);
     }
     return Promise.resolve(run(key));
+  };
+  call.cancel = (key: string): void => {
+    const held = open.get(key);
+    if (held === undefined) return;
+    clearTimeout(held.timer);
+    open.delete(key);
   };
   call.dispose = (): void => {
     for (const held of open.values()) clearTimeout(held.timer);

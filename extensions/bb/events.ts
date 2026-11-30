@@ -229,6 +229,7 @@ export function createEventReader(
       inFlight.delete(threadId);
       held.delete(threadId);
       providers.delete(threadId);
+      readSoon.cancel(threadId);
       const { handle } = db();
       handle.transaction(() => {
         handle.prepare("DELETE FROM usage_records WHERE thread_id = ?").run(threadId);

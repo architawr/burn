@@ -952,7 +952,9 @@ export function createReportSource(
       retryAttempts.delete(threadId);
       hostSteps.delete(threadId);
       hostQueue.delete(threadId);
-      for (const map of [facts, statuses, heardAt, reports, versions, saved, reading, looking, starts, owners, missing, ran, unwatchedThreads]) map.delete(threadId);
+      for (const map of [facts, statuses, heardAt, reports, versions, saved, reading, looking, starts, owners, missing, ran, unwatchedThreads, logProviders]) map.delete(threadId);
+      // A window still open would otherwise read and announce the deleted thread at its end.
+      logChanged.cancel(threadId);
       await events.forget(threadId);
     },
     dispose() {
