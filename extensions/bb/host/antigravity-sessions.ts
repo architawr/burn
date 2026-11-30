@@ -1,7 +1,7 @@
-import { open, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, normalize } from "node:path";
 import { ANTIGRAVITY_PRICES, listCost, type PriceOverrides, priceOf, type PriceRow } from "../../../src/prices.js";
 import { buildReport, type EntryLike, promptExcerpt, type UsageReport } from "../../../src/report.js";
 import { opencodeModelsPath } from "./opencode-db.js";
@@ -14,12 +14,82 @@ const PER_MILLION = 1_000_000;
 const EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/;
 const PREFERRED_PROVIDERS = ["google", "anthropic", "openai", "opencode"] as const;
 
-export const antigravityBrainDir = (home = homedir()): string => join(home, ".gemini", "antigravity-cli", "brain");
+type Env = Readonly<Record<string, string | undefined>>;
+const nonEmpty = (v: string | undefined): string | undefined => (v !== undefined && v.trim() !== "" ? v.trim() : undefined);
+
+/**
+ * agy's app data directory, following its own rules: `--gemini-dir` (default `.gemini`) is taken
+ * from the home directory unless absolute, and `--app-data-dir` (default `antigravity-cli`) from
+ * the Gemini directory unless absolute. Antigravity Provider + passes the BB_ANTIGRAVITY_* variables as those flags.
+ */
+export function antigravityAppDataDir(env: Env = process.env, home = homedir()): string {
+  const gemini = nonEmpty(env.BB_ANTIGRAVITY_GEMINI_DIR) ?? ".gemini";
+  const geminiDir = isAbsolute(gemini) ? normalize(gemini) : join(home, gemini);
+  const appData = nonEmpty(env.BB_ANTIGRAVITY_APP_DATA_DIR) ?? "antigravity-cli";
+  return isAbsolute(appData) ? normalize(appData) : join(geminiDir, appData);
+}
+
+/** agy's brain directory for the profile `env` names, by default `~/.gemini/antigravity-cli/brain`. */
+export const antigravityBrainDir = (home = homedir(), env: Env = {}): string => join(antigravityAppDataDir(env, home), "brain");
+
+/** Where Antigravity Provider + records which app data directory each conversation was opened with. */
+export const antigravityBindingsPath = (env: Env = process.env, home = homedir()): string =>
+  join(nonEmpty(env.BB_ANTIGRAVITY_TASK_STATE_DIR) ?? join(home, ".bb", "plugin-data", "bb-plugin-antigravity-plus"), "profile-bindings.json");
+
+/** The brain directories that can hold a conversation. */
+export interface BrainDirs {
+  /** The directories read when a conversation is not bound to one, for messages about a missing log. */
+  fallback: readonly string[];
+  /** Where to look for one conversation, most specific first. */
+  of(id: string): Promise<readonly string[]>;
+}
+
+/**
+ * The brain directories that can hold a conversation, most specific first: the one Antigravity
+ * Provider + bound the conversation to, then the host's configured and default profiles.
+ */
+export function createBrainDirs(opts: { env?: Env; home?: string; bindingsPath?: string } = {}): BrainDirs {
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const bindingsPath = opts.bindingsPath ?? antigravityBindingsPath(env, home);
+  const fallback = [...new Set([antigravityBrainDir(home, env), antigravityBrainDir(home)])];
+  let bound: { stamp: number; dirs: Map<string, string> } | null = null;
+  async function bindings(): Promise<Map<string, string>> {
+    let stamp: number;
+    try {
+      stamp = (await stat(bindingsPath)).mtimeMs;
+    } catch {
+      return new Map();
+    }
+    if (bound?.stamp === stamp) return bound.dirs;
+    const dirs = new Map<string, string>();
+    try {
+      const state = JSON.parse(await readFile(bindingsPath, "utf8")) as { bindings?: unknown };
+      for (const b of Array.isArray(state.bindings) ? (state.bindings as unknown[]) : []) {
+        if (!isRecord(b) || typeof b.appDataDir !== "string" || !isAbsolute(b.appDataDir) || !Array.isArray(b.sessionIds)) continue;
+        for (const id of b.sessionIds) if (typeof id === "string") dirs.set(id, join(normalize(b.appDataDir), "brain"));
+      }
+    } catch {
+      // A file being rewritten is read again on its next change.
+    }
+    bound = { stamp, dirs };
+    return dirs;
+  }
+  return {
+    fallback,
+    async of(id) {
+      const own = (await bindings()).get(id);
+      return own === undefined ? fallback : [...new Set([own, ...fallback])];
+    },
+  };
+}
 
 const safeId = (id: string): boolean => /^[a-zA-Z0-9_-]+$/.test(id);
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
 const stepIndex = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
+/** Session ids a transcript can be looked up by: not BB's thread-id fallback, and no path tricks. */
+const usable = (ids: readonly string[]): string[] => [...new Set(ids)].filter((id) => !id.startsWith("thr_") && safeId(id));
 
 interface CatalogRates {
   input: number;
@@ -64,6 +134,12 @@ interface FileState {
 export interface AntigravityOptions {
   /** Burn's price overrides, which take precedence over models.dev and the built-in list prices, like Claude and Codex. */
   prices?: PriceOverrides;
+  /** The bb provider that ran the thread, which names its models: `acp-antigravity` (default) or `antigravity-plus`. */
+  provider?: string;
+  /** When a forked thread was created; steps before it were copied from the thread it was forked from. */
+  since?: number;
+  /** The session ids of the thread a forked thread was forked from. */
+  parentSessionIds?: readonly string[];
 }
 
 export interface AntigravitySessions {
@@ -161,6 +237,7 @@ const rowOf = (table: PriceOverrides, model: string): PriceRow | null => priceOf
 
 function toEntry(
   row: ParsedRow,
+  provider: string,
   catalog: unknown,
   overrides: PriceOverrides,
   ratesCache: Map<string, CatalogRates | null>,
@@ -193,7 +270,7 @@ function toEntry(
     timestamp: row.timestamp,
     message: {
       role: "assistant",
-      provider: "acp-antigravity",
+      provider,
       model: row.model,
       ...(row.stopReason !== undefined ? { stopReason: row.stopReason } : {}),
       ...(row.toolCalls.length > 0 ? { content: row.toolCalls } : {}),
@@ -270,12 +347,16 @@ function parseRow(raw: Record<string, unknown>): ParsedRow | null {
 }
 
 /**
- * Reads Antigravity CLI (`agy`) session transcripts under `~/.gemini/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl`.
+ * Reads Antigravity CLI (`agy`) session transcripts at `<brain>/<sessionId>/.system_generated/logs/transcript.jsonl`,
+ * for both `acp-antigravity` and `antigravity-plus` threads. The brain is `dir` when given, else the one Antigravity
+ * Provider + bound the conversation to, then the host's configured and default profiles (see `createBrainDirs`).
  * Prices tokens from Burn's `priceOverrides` first, then from opencode's cached `models.dev` catalog (stripping
  * effort suffixes such as `-high`), then from Burn's built-in `ANTIGRAVITY_PRICES`, or leaves tokens unpriced.
  * Overrides and built-in prices match the exact model id before the one without its effort suffix.
  */
-export function createAntigravitySessions(opts: { dir: string; modelsPath?: string }): AntigravitySessions {
+export function createAntigravitySessions(opts: { dir?: string | BrainDirs; modelsPath?: string } = {}): AntigravitySessions & { dirs: readonly string[] } {
+  const brains: BrainDirs =
+    typeof opts.dir === "string" ? { fallback: [opts.dir], of: async () => [opts.dir as string] } : (opts.dir ?? createBrainDirs());
   const modelsPath = opts.modelsPath ?? opencodeModelsPath();
   const files = new Map<string, FileState>();
   let catalog: unknown = null;
@@ -381,21 +462,46 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
     return state;
   }
 
+  /** A conversation's transcript in the first brain directory that has it; null when none does. */
+  async function transcriptOf(id: string): Promise<FileState | null> {
+    for (const brain of await brains.of(id)) {
+      const state = await readTranscript(join(brain, id, ".system_generated", "logs", "transcript.jsonl"));
+      if (state !== null) return state;
+    }
+    return null;
+  }
+
   async function report(sessionIds: readonly string[], timeZone: string, own: AntigravityOptions): Promise<{ report: UsageReport; at: number } | null> {
-    const ids = [...new Set(sessionIds)].filter((id) => !id.startsWith("thr_") && safeId(id));
+    const ids = usable(sessionIds);
     if (ids.length === 0) return null;
     const loadedCatalog = loadCatalog();
     const overrides = own.prices ?? {};
+    const provider = own.provider ?? "acp-antigravity";
+    // A fork's transcript starts with the steps it copied, which its parent already counts. agy writes whole
+    // seconds, so in the second the fork was made a step counts unless the parent has the same one.
+    const since = own.since ?? 0;
+    const boundary = Math.floor(since / 1000) * 1000;
+    const inherited = new Set<string>();
+    if (own.since !== undefined) {
+      for (const id of usable(own.parentSessionIds ?? [])) {
+        if (ids.includes(id)) continue;
+        const parent = await transcriptOf(id).catch(() => null);
+        for (const [index, row] of parent?.steps ?? []) if (Date.parse(row.timestamp) === boundary) inherited.add(JSON.stringify([index, row]));
+      }
+    }
+    const copied = (index: number | null, row: ParsedRow): boolean => {
+      const time = Date.parse(row.timestamp);
+      return time === boundary ? index !== null && inherited.has(JSON.stringify([index, row])) : time < since;
+    };
     const entries: EntryLike[] = [];
     let found = 0;
     let missing = 0;
     let compacted = 0;
     let at = 0;
     for (const id of ids) {
-      const path = join(opts.dir, id, ".system_generated", "logs", "transcript.jsonl");
       let state: FileState | null;
       try {
-        state = await readTranscript(path);
+        state = await transcriptOf(id);
       } catch (err) {
         warnOnce(`could not read Antigravity transcript for ${id}`, err);
         missing++;
@@ -408,7 +514,8 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
       found++;
       at = Math.max(at, state.stamp);
       if (state.lowest !== null && state.lowest > 0) compacted++;
-      for (const row of [...state.steps.values(), ...state.loose]) entries.push(toEntry(row, loadedCatalog, overrides, catalogRatesCache));
+      for (const [index, row] of state.steps) if (!copied(index, row)) entries.push(toEntry(row, provider, loadedCatalog, overrides, catalogRatesCache));
+      for (const row of state.loose) if (!copied(null, row)) entries.push(toEntry(row, provider, loadedCatalog, overrides, catalogRatesCache));
     }
     if (found === 0 || entries.length === 0) return null;
     entries.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
@@ -426,6 +533,7 @@ export function createAntigravitySessions(opts: { dir: string; modelsPath?: stri
   }
 
   return {
+    dirs: brains.fallback,
     reportOf(ids, zone, own = {}) {
       const run = gate.then(() => report(ids, zone, own));
       gate = run.catch(() => undefined);
