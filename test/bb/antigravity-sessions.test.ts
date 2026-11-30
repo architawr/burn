@@ -34,10 +34,11 @@ function planner(
     error?: string;
     tools?: string[];
     created_at?: string;
+    step?: number;
   } = {},
 ) {
   return {
-    step_index: 1,
+    step_index: opts.step ?? 1,
     source: "MODEL",
     type: "PLANNER_RESPONSE",
     status: opts.status ?? "DONE",
@@ -139,8 +140,8 @@ describe("createAntigravitySessions", () => {
     const s = setup({ withCatalog: false });
     s.writeSession("ses-uuid-2", [
       userInput("Hello"),
-      planner({ model: "gemini-4-hydrogen-high", input: 1_000_000, cacheRead: 0, output: 100_000 }),
-      planner({ model: "custom-unpriced-medium", input: 500, cacheRead: 0, output: 200 }),
+      planner({ model: "custom-priced-high", input: 1_000_000, cacheRead: 0, output: 100_000 }),
+      planner({ model: "custom-unpriced-medium", input: 500, cacheRead: 0, output: 200, step: 2 }),
     ]);
 
     const unpriced = await s.reader.reportOf(["ses-uuid-2"], "UTC");
@@ -150,7 +151,7 @@ describe("createAntigravitySessions", () => {
     expect(unpriced?.report.estimated).toBe(false);
 
     const overridden = await s.reader.reportOf(["ses-uuid-2"], "UTC", {
-      prices: { "gemini-4-hydrogen-high": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 } },
+      prices: { "custom-priced-high": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 } },
     });
     // 1M * 2 + 0.1M * 10 = 3.0; custom-unpriced-medium stays 0
     expect(overridden?.report.cost.total).toBeCloseTo(3, 9);
@@ -242,5 +243,44 @@ describe("catalog pricing cache and override precedence", () => {
     expect(scans).toBe(1);
     expect(catalogRatesOf(catalog, "gemini-pro-orchestrator-neon", new Map())).not.toBeNull();
     expect(scans).toBe(2);
+  });
+});
+
+const parent = "00000000-0000-0000-0000-000000000001";
+const rate = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 };
+
+describe("built-in Antigravity list prices", () => {
+  it("prices Gemini and Claude at built-in list prices without a catalog, and lets the catalog and overrides win", async () => {
+    const s = setup({ withCatalog: false });
+    s.writeSession(parent, [
+      userInput("Hi"),
+      planner({ model: "gemini-4-neon-high", input: 1_000_000, cacheRead: 0, output: 0 }),
+      planner({ model: "claude-sonnet-5-5-high", input: 0, cacheRead: 0, output: 1_000_000, step: 2 }),
+    ]);
+    const builtIn = await s.reader.reportOf([parent], "UTC");
+    expect(builtIn?.report.coverage).not.toBe("partial");
+    expect(builtIn?.report.estimated).toBe(true);
+    expect(builtIn?.report.cost.total).toBeCloseTo(3 + 10, 9);
+    // An override for the exact model id comes before one for the model without its effort suffix.
+    const overridden = await s.reader.reportOf([parent], "UTC", {
+      prices: { "gemini-4-neon": { ...rate, input: 4 }, "gemini-4-neon-high": { ...rate, input: 5 } },
+    });
+    expect(overridden?.report.cost.total).toBeCloseTo(5 + 10, 9);
+
+    const c = setup();
+    writeFileSync(c.modelsPath, JSON.stringify({ google: { models: { "gemini-4-neon": { cost: { input: 2, output: 12 } } } } }));
+    c.writeSession(parent, [userInput("Hi"), planner({ model: "gemini-4-neon-high", input: 1_000_000, cacheRead: 0, output: 0 })]);
+    expect((await c.reader.reportOf([parent], "UTC"))?.report.cost.total).toBeCloseTo(2, 9);
+  });
+
+  it("prices Gemini 3.1 Pro's long prompts at its tier above 200k input tokens", async () => {
+    const s = setup({ withCatalog: false });
+    s.writeSession(parent, [
+      userInput("Hi"),
+      planner({ model: "gemini-3.1-pro-preview", input: 200_000, cacheRead: 0, output: 0 }),
+      planner({ model: "gemini-3.1-pro-preview", input: 300_000, cacheRead: 0, output: 0, step: 2 }),
+    ]);
+    // 200k at the base $2/M, 300k at the tier's $4/M.
+    expect((await s.reader.reportOf([parent], "UTC"))?.report.cost.total).toBeCloseTo(0.4 + 1.2, 9);
   });
 });

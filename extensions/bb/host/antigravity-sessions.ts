@@ -2,7 +2,7 @@ import { open, stat } from "node:fs/promises";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { listCost, type PriceOverrides, priceOf, type PriceRow } from "../../../src/prices.js";
+import { ANTIGRAVITY_PRICES, listCost, type PriceOverrides, priceOf, type PriceRow } from "../../../src/prices.js";
 import { buildReport, type EntryLike, promptExcerpt, type UsageReport } from "../../../src/report.js";
 import { opencodeModelsPath } from "./opencode-db.js";
 
@@ -53,7 +53,7 @@ interface FileState {
 }
 
 export interface AntigravityOptions {
-  /** Burn's price overrides, which take precedence over models.dev, like Claude and Codex. */
+  /** Burn's price overrides, which take precedence over models.dev and the built-in list prices, like Claude and Codex. */
   prices?: PriceOverrides;
 }
 
@@ -147,6 +147,9 @@ function priceRowToCost(price: PriceRow, row: Extract<ParsedRow, { kind: "assist
   return listCost(price, { input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite }, { tiers: true });
 }
 
+/** A price row for the exact model id, else for the id without its effort suffix. */
+const rowOf = (table: PriceOverrides, model: string): PriceRow | null => priceOf(table, model) ?? priceOf(table, stripEffortSuffix(model));
+
 function toEntry(
   row: ParsedRow,
   catalog: unknown,
@@ -158,7 +161,7 @@ function toEntry(
   }
   let cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   let estimated = false;
-  const override = priceOf(overrides, row.model);
+  const override = rowOf(overrides, row.model);
   if (override !== null) {
     cost = priceRowToCost(override, row);
     estimated = true;
@@ -167,6 +170,13 @@ function toEntry(
     if (catalogRates !== null) {
       cost = priceFromCatalog(catalogRates, row);
       estimated = true;
+    } else {
+      // Without opencode's models.dev catalog, or a model it lacks, Burn's own list prices for Antigravity's models.
+      const builtIn = rowOf(ANTIGRAVITY_PRICES, row.model);
+      if (builtIn !== null) {
+        cost = priceRowToCost(builtIn, row);
+        estimated = true;
+      }
     }
   }
   return {
@@ -245,8 +255,9 @@ function consumeLine(state: FileState, line: string): void {
 
 /**
  * Reads Antigravity CLI (`agy`) session transcripts under `~/.gemini/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl`.
- * Prices tokens from Burn's `priceOverrides` first (by exact model id), then from opencode's cached
- * `models.dev` catalog (stripping effort suffixes such as `-high`), or leaves tokens unpriced.
+ * Prices tokens from Burn's `priceOverrides` first, then from opencode's cached `models.dev` catalog (stripping
+ * effort suffixes such as `-high`), then from Burn's built-in `ANTIGRAVITY_PRICES`, or leaves tokens unpriced.
+ * Overrides and built-in prices match the exact model id before the one without its effort suffix.
  */
 export function createAntigravitySessions(opts: { dir: string; modelsPath?: string }): AntigravitySessions {
   const modelsPath = opts.modelsPath ?? opencodeModelsPath();
